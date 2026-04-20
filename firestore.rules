@@ -1,0 +1,11 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Incluye el documento users/{uid} y todo lo de debajo (p. ej. stratos/app_state).
+    // Publica estas reglas: Firebase Console → Firestore → Reglas → Publicar,
+    // o desde la carpeta del proyecto: firebase deploy --only firestore:rules
+    match /users/{userId}/{document=**} {
+      allow read, write: if request.auth != null && request.auth.uid == userId;
+    }
+  }
+}

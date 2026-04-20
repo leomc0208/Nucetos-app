@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Mismo ID que kGoogleWebClientId en lib/firebase_options.dart (cliente OAuth Web).
+         google-services.json no incluye oauth_client Web; Credential Manager lo usa como respaldo. -->
+    <string name="default_web_client_id" translatable="false">585007402653-au7n79i47g887qghric1c0l2li4i2nib.apps.googleusercontent.com</string>
+</resources>

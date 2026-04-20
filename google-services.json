@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "585007402653",
+    "project_id": "nucetos-app",
+    "storage_bucket": "nucetos-app.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:585007402653:android:c0069a0aed351bb45ece74",
+        "android_client_info": {
+          "package_name": "com.example.nucetos"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCV8BKYAcYI7F2wDo_8m54HA_oDiE40z30"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
