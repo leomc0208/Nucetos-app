@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:convert';
 import 'package:flutter/foundation.dart'
     show kIsWeb, defaultTargetPlatform, TargetPlatform;
+import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
 import 'package:fl_chart/fl_chart.dart';
 import 'package:http/http.dart' as http;
@@ -61,7 +62,7 @@ Future<void> ensureFirebaseSessionForUser(String email, String password) async {
         if (cred.user != null) {
           await FirebaseFirestore.instance.collection('users').doc(cred.user!.uid).set({
             'email': email,
-            'full_name': 'Usuario STRATOS',
+            'full_name': 'Usuario NUSETOS',
             'is_active': true,
             'createdAt': FieldValue.serverTimestamp(),
           }, SetOptions(merge: true));
@@ -142,7 +143,7 @@ Future<bool> _showManualPasswordDialog(BuildContext context) async {
       builder: (ctx, setStateModal) {
         return AlertDialog(
           backgroundColor: const Color(0xFF1E1E1E),
-          title: buildDialogTitle(ctx, 'Seguridad STRATOS'),
+          title: buildDialogTitle(ctx, 'Seguridad NUSETOS'),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -192,6 +193,9 @@ class Product {
   double stock; 
   double minStock;
   bool isArchived; // Para ocultar del catálogo sin perder historial si hay stock
+  double saleQuantity; // Cantidad estándar por venta (ej. 300gr)
+  double targetPrice; // Precio total objetivo por el lote (ej. 12$)
+  double batchQuantity; // Cantidad total del lote para la meta (ej. 5000gr)
 
   Product({
     required this.id,
@@ -207,6 +211,9 @@ class Product {
     this.stock = 0.0,
     this.minStock = 1.0,
     this.isArchived = false,
+    this.saleQuantity = 1.0,
+    this.targetPrice = 0.0,
+    this.batchQuantity = 0.0,
   });
 
   Map<String, dynamic> toJson() => {
@@ -223,6 +230,9 @@ class Product {
         'stock': stock,
         'minStock': minStock,
         'isArchived': isArchived,
+        'saleQuantity': saleQuantity,
+        'targetPrice': targetPrice,
+        'batchQuantity': batchQuantity,
       };
 
   factory Product.fromJson(Map<String, dynamic> json) => Product(
@@ -239,9 +249,11 @@ class Product {
         stock: json['stock']?.toDouble() ?? 0.0,
         minStock: json['minStock']?.toDouble() ?? 1.0,
         isArchived: json['isArchived'] ?? false,
+        saleQuantity: json['saleQuantity']?.toDouble() ?? 1.0,
+        targetPrice: json['targetPrice']?.toDouble() ?? 0.0,
+        batchQuantity: json['batchQuantity']?.toDouble() ?? 0.0,
       );
 
-  // Método para convertir a Map para Supabase
   Map<String, dynamic> toSupabase() => {
     'id': id,
     'name': name,
@@ -256,6 +268,9 @@ class Product {
     'stock': stock,
     'min_stock': minStock,
     'is_archived': isArchived,
+    'sale_quantity': saleQuantity,
+    'target_price': targetPrice,
+    'batch_quantity': batchQuantity,
   };
 }
 
@@ -516,6 +531,9 @@ class AppState extends ChangeNotifier {
 
     // Sincronizar desde la nube en segundo plano (sin await para no bloquear UI)
     _mergeFromFirestoreIfAvailable().then((_) => notifyListeners());
+
+    // Obtener tasa oficial al iniciar para mostrar precios en Bs inmediatamente
+    BcvService.fetchRate().then((_) => notifyListeners());
   }
 
   Future<void> saveData() async {
@@ -665,6 +683,19 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  void deletePayment(String transactionId, int paymentIndex) {
+    try {
+      final t = transactions.firstWhere((tx) => tx.id == transactionId);
+      if (paymentIndex >= 0 && paymentIndex < t.payments.length) {
+        t.payments.removeAt(paymentIndex);
+        saveData();
+        notifyListeners();
+      }
+    } catch (e) {
+      print('Error al eliminar abono: $e');
+    }
+  }
+
   void deleteTransaction(String id) {
     transactions.removeWhere((tx) => tx.id == id);
     saveData();
@@ -713,10 +744,10 @@ class AppState extends ChangeNotifier {
       )
     );
     
-    // Sincronización de Salida: Descontar del inventario
+    // Sincronización de Salida: Descontar del inventario (cantidad de unidades * porción definida)
     final pIdx = products.indexWhere((p) => p.id == product.id);
     if (pIdx != -1) {
-      products[pIdx].stock -= quantity;
+      products[pIdx].stock -= (quantity * products[pIdx].saleQuantity);
     }
       
 
@@ -779,6 +810,15 @@ class AppState extends ChangeNotifier {
       products[idx].category = category;
       products[idx].minStock = minStock;
       if (imagePath != null) products[idx].imagePath = imagePath;
+      saveData();
+      notifyListeners();
+    }
+  }
+
+  void unarchiveProduct(String id) {
+    final idx = products.indexWhere((p) => p.id == id);
+    if (idx != -1) {
+      products[idx].isArchived = false;
       saveData();
       notifyListeners();
     }
@@ -1000,11 +1040,13 @@ Widget buildDialogTitle(BuildContext context, String title) {
 
 void showProductForm(BuildContext context, Product? product) {
   final nameCtrl = TextEditingController(text: product?.name ?? '');
-  final priceCtrl = TextEditingController(text: product?.price.toString() ?? '');
-  String priceCurrency = product?.priceCurrency ?? '\$';
+  final targetPriceCtrl = TextEditingController(text: product?.targetPrice.toString() ?? '');
+  final batchQtyCtrl = TextEditingController(text: product?.batchQuantity.toString() ?? '');
+  final priceCurrency = product?.priceCurrency ?? '\$';
   final costCtrl = TextEditingController(text: product?.cost.toString() ?? '');
-  String costCurrency = product?.costCurrency ?? '\$';
-  final stockCtrl = TextEditingController(text: product?.stock.toString() ?? '0');
+  final costCurrency = product?.costCurrency ?? '\$';
+  final saleQtyCtrl = TextEditingController(text: product?.saleQuantity.toString() ?? '1');
+  final stockValue = product?.stock ?? 0.0;
   final minStockCtrl = TextEditingController(text: product?.minStock.toString() ?? '1.0');
   final unitCtrl = TextEditingController(text: product?.unit ?? 'U');
   String selectedCategory = product?.category ?? 'Otros';
@@ -1019,7 +1061,7 @@ void showProductForm(BuildContext context, Product? product) {
       builder: (context, setState) {
         return Padding(
           padding: EdgeInsets.only(
-            bottom: MediaQuery.of(context).viewInsets.bottom,
+            bottom: MediaQuery.of(context).viewInsets.bottom + MediaQuery.of(context).padding.bottom + 16,
             left: 20, right: 20, top: 20
           ),
           child: SingleChildScrollView(
@@ -1063,124 +1105,132 @@ void showProductForm(BuildContext context, Product? product) {
                   decoration: const InputDecoration(labelText: 'Nombre del Producto', prefixIcon: Icon(Icons.shopping_bag_outlined)),
                   textCapitalization: TextCapitalization.sentences,
                 ),
-                const SizedBox(height: 12),
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: priceCtrl,
-                        decoration: InputDecoration(
-                          labelText: 'Precio Venta', 
-                          prefixIcon: const Icon(Icons.sell_outlined),
-                          suffixIcon: Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 8),
-                            child: DropdownButtonHideUnderline(
-                              child: DropdownButton<String>(
-                                value: priceCurrency,
+                const SizedBox(height: 20),
+                // --- SECCIÓN DE PRECIO POR LOTE ---
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: Colors.white.withOpacity(0.05),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: Colors.white10),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text('CONFIGURACIÓN DE PRECIO (POR LOTE)', style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Colors.grey, letterSpacing: 1)),
+                      const SizedBox(height: 12),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              controller: targetPriceCtrl,
+                              onChanged: (_) => setState(() {}),
+                              decoration: const InputDecoration(
+                                labelText: 'Precio Total Lote', 
+                                prefixText: '\$ ',
                                 isDense: true,
-                                dropdownColor: const Color(0xFF1E1E1E),
-                                items: ['\$', 'Bs'].map((c) => DropdownMenuItem(value: c, child: Text(c, style: const TextStyle(fontWeight: FontWeight.bold)))).toList(),
-                                onChanged: (val) => setState(() => priceCurrency = val!),
                               ),
+                              keyboardType: const TextInputType.numberWithOptions(decimal: true),
                             ),
                           ),
-                        ),
-                        keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                       child: TextField(
-                        controller: costCtrl,
-                        readOnly: product != null,
-                        decoration: InputDecoration(
-                          labelText: 'Costo Adq.', 
-                          enabled: product == null,
-                          prefixIcon: const Icon(Icons.payments_outlined),
-                          suffixIcon: product != null ? null : Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 8),
-                            child: DropdownButtonHideUnderline(
-                              child: DropdownButton<String>(
-                                value: costCurrency,
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: TextField(
+                              controller: batchQtyCtrl,
+                              onChanged: (_) => setState(() {}),
+                              decoration: InputDecoration(
+                                labelText: 'Cant. Total Lote', 
+                                suffixText: unitCtrl.text,
                                 isDense: true,
-                                dropdownColor: const Color(0xFF1E1E1E),
-                                items: ['\$', 'Bs'].map((c) => DropdownMenuItem(value: c, child: Text(c, style: const TextStyle(fontWeight: FontWeight.bold)))).toList(),
-                                onChanged: (val) => setState(() => costCurrency = val!),
                               ),
+                              keyboardType: const TextInputType.numberWithOptions(decimal: true),
                             ),
                           ),
-                        ),
-                        keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                        ],
                       ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: stockCtrl,
-                        decoration: InputDecoration(
-                          labelText: 'Stock Actual', 
-                          isDense: true,
-                          contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
-                          suffix: Container(
-                            width: 55, 
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.end,
+                      const SizedBox(height: 12),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              controller: saleQtyCtrl,
+                              onChanged: (_) => setState(() {}),
+                              decoration: InputDecoration(
+                                labelText: 'Porción a vender', 
+                                suffixText: unitCtrl.text,
+                                isDense: true,
+                              ),
+                              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                SizedBox(
-                                  width: 30,
-                                  child: TextField(
-                                    controller: unitCtrl,
-                                    textAlign: TextAlign.right,
-                                    style: const TextStyle(fontSize: 10, color: Color(0xFF007BFF), fontWeight: FontWeight.bold),
-                                    decoration: const InputDecoration(border: InputBorder.none, isDense: true, contentPadding: EdgeInsets.zero),
-                                  ),
-                                ),
-                                GestureDetector(
-                                  onTapDown: (details) {
-                                    final offset = details.globalPosition;
-                                    showMenu<String>(
-                                      context: context,
-                                      position: RelativeRect.fromLTRB(offset.dx, offset.dy, offset.dx, offset.dy),
-                                      color: const Color(0xFF1E1E1E),
-                                      items: ['U', 'kg', 'gr', 'paq'].map((u) => PopupMenuItem(value: u, child: Text(u, style: const TextStyle(fontSize: 12)))).toList(),
-                                    ).then((val) {
-                                      if (val != null) setState(() => unitCtrl.text = val);
-                                    });
-                                  },
-                                  child: const Icon(Icons.arrow_drop_down, color: Colors.grey, size: 18),
-                                ),
+                                const Text('Precio', style: TextStyle(fontSize: 11, color: Colors.grey)),
+                                Builder(builder: (context) {
+                                  final tp = double.tryParse(targetPriceCtrl.text) ?? 0.0;
+                                  final bq = double.tryParse(batchQtyCtrl.text) ?? 1.0;
+                                  final sq = double.tryParse(saleQtyCtrl.text) ?? 1.0;
+                                  final suggestion = (tp / (bq > 0 ? bq : 1)) * sq;
+                                  return Text(
+                                    formatCurrency.format(suggestion),
+                                    style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.greenAccent),
+                                  );
+                                }),
                               ],
                             ),
                           ),
-                        ),
-                        keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                        ],
                       ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: DropdownButtonFormField<String>(
-                        value: selectedCategory,
-                        decoration: const InputDecoration(labelText: 'Categoría', prefixIcon: Icon(Icons.category_outlined), isDense: true),
-                        dropdownColor: const Color(0xFF1E1E1E),
-                        items: ['Ropa', 'Tecnología', 'Alimentos', 'Inventario', 'Otros'].map((String category) {
-                          return DropdownMenuItem(value: category, child: Text(category, style: const TextStyle(fontSize: 13)));
-                        }).toList(),
-                        onChanged: (val) => setState(() => selectedCategory = val!),
-                      ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
-                const SizedBox(height: 12),
+                const SizedBox(height: 20),
+                Container(
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: Colors.white.withOpacity(0.04),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: Colors.white10),
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text('Stock Actual', style: TextStyle(fontSize: 11, color: Colors.grey)),
+                            const SizedBox(height: 6),
+                            Text('$stockValue ${unitCtrl.text}', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                          ],
+                        ),
+                      ),
+                      Container(width: 1, height: 36, color: Colors.white12),
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.only(left: 16),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text('Costo Adq. (Unit)', style: TextStyle(fontSize: 11, color: Colors.grey)),
+                              const SizedBox(height: 6),
+                              Text('${costCurrency}${double.tryParse(costCtrl.text) ?? 0.0}', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Colors.orangeAccent)),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 20),
                 TextField(
                   controller: minStockCtrl,
                   decoration: const InputDecoration(labelText: 'Mínimo de Stock para Notificar', prefixIcon: Icon(Icons.notifications_active_outlined)),
                   keyboardType: const TextInputType.numberWithOptions(decimal: true),
                 ),
-                const SizedBox(height: 24),
+                const SizedBox(height: 28),
                 ElevatedButton(
                   style: ElevatedButton.styleFrom(
                     backgroundColor: const Color(0xFF007BFF),
@@ -1189,20 +1239,31 @@ void showProductForm(BuildContext context, Product? product) {
                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
                   ),
                   onPressed: () {
-                    final price = double.tryParse(priceCtrl.text) ?? 0;
-                    final cost = double.tryParse(costCtrl.text) ?? 0;
-                    final currentStock = double.tryParse(stockCtrl.text) ?? 0;
+                    final tp = double.tryParse(targetPriceCtrl.text) ?? 0.0;
+                    final bq = double.tryParse(batchQtyCtrl.text) ?? 1.0;
+                    final sq = double.tryParse(saleQtyCtrl.text) ?? 1.0;
+                    
+                    // Precio por porción de venta
+                    final salePrice = (tp / (bq > 0 ? bq : 1)) * sq;
+                    
+                    final cost = double.tryParse(costCtrl.text) ?? 0.0;
                     final minStock = double.tryParse(minStockCtrl.text) ?? 1.0;
-                    if (nameCtrl.text.isNotEmpty && price > 0) {
+
+                    if (nameCtrl.text.isNotEmpty && tp > 0) {
                       if (product == null) {
-                        appState.addProduct(nameCtrl.text, price, priceCurrency, cost, costCurrency, unitCtrl.text, selectedCategory, currentImagePath, minStock);
+                        appState.addProduct(nameCtrl.text, salePrice, priceCurrency, cost, costCurrency, unitCtrl.text, selectedCategory, currentImagePath, minStock);
+                        final newProd = appState.products.last;
+                        newProd.saleQuantity = sq;
+                        newProd.targetPrice = tp;
+                        newProd.batchQuantity = bq;
+                        appState.saveData();
                       } else {
-                        // Al actualizar, también guardamos el stock manual y el costo (aunque esté bloqueado en UI)
-                        appState.updateProduct(product.id, nameCtrl.text, price, priceCurrency, cost, costCurrency, unitCtrl.text, selectedCategory, currentImagePath, minStock);
-                        // Forzamos el stock si se cambió manualmente
+                        appState.updateProduct(product.id, nameCtrl.text, salePrice, priceCurrency, cost, costCurrency, unitCtrl.text, selectedCategory, currentImagePath, minStock);
                         final idx = appState.products.indexWhere((p) => p.id == product.id);
                         if (idx != -1) {
-                          appState.products[idx].stock = currentStock;
+                          appState.products[idx].saleQuantity = sq;
+                          appState.products[idx].targetPrice = tp;
+                          appState.products[idx].batchQuantity = bq;
                           appState.saveData();
                           appState.notifyListeners();
                         }
@@ -1228,6 +1289,15 @@ void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   HttpOverrides.global = MyHttpOverrides();
 
+  // Hacer que la barra de navegación de Android sea transparente/inmersiva
+  SystemChrome.setSystemUIOverlayStyle(const SystemUiOverlayStyle(
+    systemNavigationBarColor: Color(0xFF121212),
+    systemNavigationBarIconBrightness: Brightness.light,
+    statusBarColor: Colors.transparent,
+    statusBarIconBrightness: Brightness.light,
+  ));
+  SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+
   await ensureFirebaseInitialized();
   if (!firebaseOptionsConfigured) {
     debugPrint(
@@ -1246,16 +1316,16 @@ void main() async {
     debugPrint('Supabase no se inicializa: usa Firebase (email o Google).');
   }
 
-  runApp(const NucetosApp());
+  runApp(const NusetosApp());
 }
 
-class NucetosApp extends StatelessWidget {
-  const NucetosApp({super.key});
+class NusetosApp extends StatelessWidget {
+  const NusetosApp({super.key});
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'STRATOS',
+      title: 'NUSETOS',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         brightness: Brightness.dark,
@@ -1509,7 +1579,7 @@ class _LoginScreenState extends State<LoginScreen> {
         if (profile == null) {
           debugPrint('REPARANDO: Perfil no encontrado por ID, buscando por email...');
           
-          final fullName = user.userMetadata?['full_name'] ?? 'Usuario STRATOS';
+          final fullName = user.userMetadata?['full_name'] ?? 'Usuario NUSETOS';
 
           try {
             // Verificar si el email ya existe con otro ID para "limpiar"
@@ -1806,7 +1876,7 @@ class _LoginScreenState extends State<LoginScreen> {
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
                 const Text(
-                  'STRATOS',
+                  'NUSETOS',
                   style: TextStyle(
                     fontSize: 48,
                     fontWeight: FontWeight.bold,
@@ -2030,7 +2100,7 @@ class _HomePageState extends State<HomePage> {
             await appState.setAuthenticated(false);
           },
         ),
-        title: const Text('STRATOS'),
+        title: const Text('NUSETOS'),
         actions: [
           AnimatedBuilder(
             animation: appState,
@@ -2125,6 +2195,7 @@ class CatalogScreen extends StatefulWidget {
 
 class _CatalogScreenState extends State<CatalogScreen> {
   final Map<String, double> _selectedProducts = {};
+  bool _showArchived = false;
   String _searchQuery = '';
 
   void _confirmDeleteProduct(BuildContext context, Product product) {
@@ -2138,17 +2209,17 @@ class _CatalogScreenState extends State<CatalogScreen> {
           TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar', style: TextStyle(color: Colors.white70))),
           ElevatedButton(
             onPressed: () {
-              appState.deleteProduct(product.id);
+              appState.deleteProduct(product.id, force: product.isArchived);
               if (_selectedProducts.containsKey(product.id)) {
                 setState(() => _selectedProducts.remove(product.id));
               }
               Navigator.pop(ctx);
               ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(content: Text('${product.name} ${product.stock > 0 ? "ocultado (con stock)" : "eliminado"}'))
+                SnackBar(content: Text(product.isArchived ? '${product.name} eliminado definitivamente' : '${product.name} ${product.stock > 0 ? "ocultado (con stock)" : "eliminado"}'))
               );
             },
             style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF800020)),
-            child: const Text('Eliminar'),
+            child: Text(product.isArchived ? 'Eliminar Definitivamente' : 'Eliminar'),
           ),
         ],
       ),
@@ -2156,46 +2227,19 @@ class _CatalogScreenState extends State<CatalogScreen> {
   }
 
   void _toggleProductSelection(Product product) {
-    if (_selectedProducts.containsKey(product.id)) {
-      setState(() => _selectedProducts.remove(product.id));
-    } else {
-      if (product.stock <= 0) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Este producto no tiene stock disponible')));
-        return;
+    setState(() {
+      if (_selectedProducts.containsKey(product.id)) {
+        _selectedProducts.remove(product.id);
+      } else {
+        if (product.stock <= 0) {
+          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Este producto no tiene stock disponible')));
+          return;
+        }
+        _selectedProducts[product.id] = 1.0;
       }
-      _askForQuantity(product);
-    }
+    });
   }
 
-  void _askForQuantity(Product product) {
-    final qtyCtrl = TextEditingController(text: '1');
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF1E1E1E),
-        title: buildDialogTitle(ctx, 'Cantidad de ${product.name}'),
-        content: TextField(
-          controller: qtyCtrl,
-          decoration: InputDecoration(labelText: 'Cantidad (${product.unit})'),
-          keyboardType: const TextInputType.numberWithOptions(decimal: true),
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar', style: TextStyle(color: Colors.grey))),
-          ElevatedButton(
-            onPressed: () {
-              final qty = double.tryParse(qtyCtrl.text) ?? 0;
-              if (qty > 0) {
-                setState(() => _selectedProducts[product.id] = qty);
-                Navigator.pop(ctx);
-              }
-            },
-            style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF800020)),
-            child: const Text('Agregar'),
-          ),
-        ],
-      ),
-    );
-  }
 
   Widget _buildCartSummary() {
     double total = 0;
@@ -2250,10 +2294,17 @@ class _CatalogScreenState extends State<CatalogScreen> {
     );
   }
 
-  void _showBatchSaleDialog(double total) {
+  void _showBatchSaleDialog(double initialTotal) {
     final clientCtrl = TextEditingController();
     final phoneCtrl = TextEditingController();
     final paymentCtrl = TextEditingController();
+    
+    // Controladores para las cantidades de cada producto
+    final Map<String, TextEditingController> qtyControllers = {};
+    _selectedProducts.forEach((id, qty) {
+      qtyControllers[id] = TextEditingController(text: qty.toInt().toString());
+    });
+
     DateTime selectedDate = DateTime.now();
     DateTime? dueDate;
 
@@ -2261,6 +2312,14 @@ class _CatalogScreenState extends State<CatalogScreen> {
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (context, setStateModal) {
+          // Calcular total dinámico
+          double currentTotal = 0;
+          _selectedProducts.forEach((id, _) {
+            final p = appState.products.firstWhere((prod) => prod.id == id);
+            final q = double.tryParse(qtyControllers[id]!.text) ?? 0;
+            currentTotal += p.price * q;
+          });
+
           return AlertDialog(
             backgroundColor: const Color(0xFF1E1E1E),
             titlePadding: const EdgeInsets.only(top: 8, left: 8, bottom: 0),
@@ -2280,7 +2339,52 @@ class _CatalogScreenState extends State<CatalogScreen> {
                     decoration: const InputDecoration(labelText: 'Teléfono (Opcional)'),
                     keyboardType: TextInputType.phone,
                   ),
+                  const SizedBox(height: 16),
+                  
+                  const Divider(color: Colors.white10),
+                  const Text('PRODUCTOS SELECCIONADOS', style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Colors.grey, letterSpacing: 1)),
                   const SizedBox(height: 12),
+                  
+                  // Lista de productos con inputs de cantidad
+                  ..._selectedProducts.keys.map((id) {
+                    final p = appState.products.firstWhere((prod) => prod.id == id);
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: 12),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            flex: 2,
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(p.name, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold)),
+                                Text('${formatCurrency.format(p.price)} c/u', style: const TextStyle(fontSize: 10, color: Colors.grey)),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          SizedBox(
+                            width: 80,
+                            child: TextField(
+                              controller: qtyControllers[id],
+                              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                              textAlign: TextAlign.center,
+                              decoration: const InputDecoration(
+                                labelText: 'Cant.', 
+                                isDense: true,
+                                border: OutlineInputBorder(),
+                                contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                              ),
+                              onChanged: (_) => setStateModal(() {}),
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  }).toList(),
+                  
+                  const Divider(color: Colors.white10),
+                  const SizedBox(height: 8),
                   ListTile(
                     contentPadding: EdgeInsets.zero,
                     title: const Text('Fecha de la Venta', style: TextStyle(color: Colors.white70, fontSize: 13)),
@@ -2297,7 +2401,6 @@ class _CatalogScreenState extends State<CatalogScreen> {
                       if (picked != null) setStateModal(() => selectedDate = picked);
                     },
                   ),
-                  const SizedBox(height: 12),
                   ListTile(
                     contentPadding: EdgeInsets.zero,
                     title: const Text('Fecha Límite de Pago', style: TextStyle(color: Colors.white70, fontSize: 13)),
@@ -2320,8 +2423,22 @@ class _CatalogScreenState extends State<CatalogScreen> {
                     decoration: const InputDecoration(labelText: 'Abono Inicial (Opcional)'),
                     keyboardType: const TextInputType.numberWithOptions(decimal: true),
                   ),
-                  const SizedBox(height: 16),
-                  Text('Total: ${formatCurrency.format(total)}', style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 18, color: Color(0xFF800020))),
+                  const SizedBox(height: 20),
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF800020).withOpacity(0.1),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: const Color(0xFF800020).withOpacity(0.3)),
+                    ),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        const Text('TOTAL A PAGAR:', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: Colors.white70)),
+                        Text(formatCurrency.format(currentTotal), style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 18, color: Colors.white)),
+                      ],
+                    ),
+                  ),
                 ],
               ),
             ),
@@ -2334,26 +2451,32 @@ class _CatalogScreenState extends State<CatalogScreen> {
                   if (clientCtrl.text.isNotEmpty) {
                     double remainingPay = pay;
 
-                    _selectedProducts.forEach((id, qty) {
-                      final p = appState.products.firstWhere((prod) => prod.id == id);
-                      double txTotal = p.price * qty;
-                      double allocatedPay = remainingPay > txTotal ? txTotal : remainingPay;
-                      remainingPay -= allocatedPay;
+                    // Procesar cada producto con su cantidad final
+                    qtyControllers.forEach((id, ctrl) {
+                      final qty = double.tryParse(ctrl.text) ?? 0;
+                      if (qty > 0) {
+                        final p = appState.products.firstWhere((prod) => prod.id == id);
+                        double txTotal = p.price * qty;
+                        double allocatedPay = remainingPay > txTotal ? txTotal : remainingPay;
+                        remainingPay -= allocatedPay;
 
-                      appState.addTransaction(
-                        clientCtrl.text,
-                        phoneCtrl.text.isNotEmpty ? phoneCtrl.text : null,
-                        p,
-                        qty,
-                        allocatedPay,
-                        selectedDate,
-                        dueDate: dueDate,
-                      );
+                        appState.addTransaction(
+                          clientCtrl.text,
+                          phoneCtrl.text.isNotEmpty ? phoneCtrl.text : null,
+                          p,
+                          qty,
+                          allocatedPay,
+                          selectedDate,
+                          dueDate: dueDate,
+                        );
+                      }
                     });
 
                     setState(() => _selectedProducts.clear());
                     Navigator.pop(ctx);
                     ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Venta procesada con éxito')));
+                  } else {
+                    ScaffoldMessenger.of(ctx).showSnackBar(const SnackBar(content: Text('Por favor, ingresa el nombre del cliente')));
                   }
                 },
                 child: const Text('Guardar'),
@@ -2371,6 +2494,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
       animation: appState,
       builder: (context, child) {
         final products = appState.products.where((p) {
+          if (_showArchived) return p.isArchived;
           if (p.isArchived) return false;
           if (_searchQuery.isNotEmpty) {
             return p.name.toLowerCase().contains(_searchQuery.toLowerCase());
@@ -2391,16 +2515,34 @@ class _CatalogScreenState extends State<CatalogScreen> {
             children: [
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
-                child: TextField(
-                  onChanged: (val) => setState(() => _searchQuery = val),
-                  decoration: InputDecoration(
-                    hintText: 'Buscar productos...',
-                    prefixIcon: const Icon(Icons.search_outlined, size: 20),
-                    contentPadding: const EdgeInsets.symmetric(vertical: 0, horizontal: 16),
-                    filled: true,
-                    fillColor: const Color(0xFF1E1E1E),
-                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
-                  ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        onChanged: (val) => setState(() => _searchQuery = val),
+                        decoration: InputDecoration(
+                          hintText: _showArchived ? 'Buscar archivados...' : 'Buscar productos...',
+                          prefixIcon: const Icon(Icons.search_outlined, size: 20),
+                          contentPadding: const EdgeInsets.symmetric(vertical: 0, horizontal: 16),
+                          filled: true,
+                          fillColor: const Color(0xFF1E1E1E),
+                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Container(
+                      decoration: BoxDecoration(
+                        color: _showArchived ? const Color(0xFF800020) : const Color(0xFF1E1E1E),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: IconButton(
+                        icon: Icon(_showArchived ? Icons.archive : Icons.archive_outlined, color: _showArchived ? Colors.white : Colors.grey),
+                        tooltip: _showArchived ? 'Ver Catálogo' : 'Ver Archivados',
+                        onPressed: () => setState(() => _showArchived = !_showArchived),
+                      ),
+                    ),
+                  ],
                 ),
               ),
               Expanded(
@@ -2478,17 +2620,38 @@ class _CatalogScreenState extends State<CatalogScreen> {
                                 Positioned(
                                   top: 5,
                                   right: 5,
-                                  child: Container(
-                                    decoration: BoxDecoration(
-                                      color: Colors.black54,
-                                      borderRadius: BorderRadius.circular(8),
-                                    ),
-                                    child: IconButton(
-                                      icon: const Icon(Icons.close, size: 18, color: Colors.white70),
-                                      onPressed: () => _confirmDeleteProduct(context, product),
-                                      padding: const EdgeInsets.all(4),
-                                      constraints: const BoxConstraints(minWidth: 18, minHeight: 18),
-                                    ),
+                                  child: Row(
+                                    children: [
+                                      if (_showArchived)
+                                        Container(
+                                          margin: const EdgeInsets.only(right: 5),
+                                          decoration: BoxDecoration(
+                                            color: const Color(0xFF007BFF),
+                                            borderRadius: BorderRadius.circular(8),
+                                          ),
+                                          child: IconButton(
+                                            icon: const Icon(Icons.unarchive_outlined, size: 18, color: Colors.white),
+                                            onPressed: () {
+                                              appState.unarchiveProduct(product.id);
+                                              ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('${product.name} devuelto al catálogo')));
+                                            },
+                                            padding: const EdgeInsets.all(4),
+                                            constraints: const BoxConstraints(minWidth: 18, minHeight: 18),
+                                          ),
+                                        ),
+                                      Container(
+                                        decoration: BoxDecoration(
+                                          color: Colors.black54,
+                                          borderRadius: BorderRadius.circular(8),
+                                        ),
+                                        child: IconButton(
+                                          icon: Icon(_showArchived ? Icons.delete_forever : Icons.close, size: 18, color: Colors.white70),
+                                          onPressed: () => _confirmDeleteProduct(context, product),
+                                          padding: const EdgeInsets.all(4),
+                                          constraints: const BoxConstraints(minWidth: 18, minHeight: 18),
+                                        ),
+                                      ),
+                                    ],
                                   ),
                                 ),
                             ],
@@ -2509,8 +2672,8 @@ class _CatalogScreenState extends State<CatalogScreen> {
                                 ),
                                 const SizedBox(height: 4),
                                 Text(
-                                  '${product.priceCurrency} ${product.price.toStringAsFixed(2)}',
-                                  style: const TextStyle(color: Color(0xFF007BFF), fontSize: 16, fontWeight: FontWeight.w900),
+                                  '(\$${product.price.toStringAsFixed(2)}/${(product.price * BcvService.currentRate).toStringAsFixed(2).replaceAll('.', ',')})',
+                                  style: const TextStyle(color: Color(0xFF007BFF), fontSize: 13, fontWeight: FontWeight.w900),
                                 ),
                                 const Spacer(),
                                 Row(
@@ -2566,6 +2729,16 @@ class CreditsScreen extends StatefulWidget {
 class _CreditsScreenState extends State<CreditsScreen> {
   String _searchQuery = '';
 
+  String _normalizeName(String name) {
+    return name.trim().toLowerCase()
+        .replaceAll('á', 'a')
+        .replaceAll('é', 'e')
+        .replaceAll('í', 'i')
+        .replaceAll('ó', 'o')
+        .replaceAll('ú', 'u')
+        .replaceAll(RegExp(r'\s+'), ' ');
+  }
+
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
@@ -2574,11 +2747,11 @@ class _CreditsScreenState extends State<CreditsScreen> {
         // Obtenemos transacciones y agrupamos por nombre (case-insensitive)
         final allTransactions = appState.transactions;
         
-        // Agrupar por nombre de cliente, ignorando archivados
+        // Agrupar por nombre de cliente normalizado, ignorando archivados
         Map<String, List<ClientTransaction>> clientGroups = {};
         for (var tx in allTransactions) {
           if (!tx.isArchived) {
-            String key = tx.clientName.trim().toLowerCase();
+            String key = _normalizeName(tx.clientName);
             clientGroups.putIfAbsent(key, () => []).add(tx);
           }
         }
@@ -2638,9 +2811,10 @@ class _CreditsScreenState extends State<CreditsScreen> {
                         final clientName = txs.first.clientName;
                         final phoneNumber = txs.first.phoneNumber;
                         final totalBalance = txs.fold(0.0, (sum, tx) => sum + tx.balance);
-                        final isFullyPaid = totalBalance <= 0;
+                        final isFullyPaid = totalBalance < 0.01;
 
                         return Card(
+                          key: Key('client_card_$key'),
                           margin: const EdgeInsets.only(bottom: 16),
                           clipBehavior: Clip.antiAlias,
                           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
@@ -2802,7 +2976,7 @@ class _CreditsScreenState extends State<CreditsScreen> {
                                                             crossAxisAlignment: CrossAxisAlignment.start,
                                                             children: [
                                                               Text(
-                                                                '${g['name'].toUpperCase()} (x${g['qty']} ${g['unit']})',
+                                                                '${g['name'].toUpperCase()} (x${g['qty']} unidades)',
                                                                 style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
                                                               ),
                                                               Row(
@@ -2954,9 +3128,10 @@ class _CreditsScreenState extends State<CreditsScreen> {
               if (amount > 0) {
                 // Aplicar el abono a las deudas cronológicamente (más viejas primero)
                 double remaining = amount;
-                for (var tx in txs) {
-                  if (remaining <= 0) break;
-                  if (tx.balance > 0) {
+                List<ClientTransaction> sortedTxs = List.from(txs)..sort((a, b) => a.date.compareTo(b.date));
+                for (var tx in sortedTxs) {
+                  if (remaining <= 0.001) break;
+                  if (tx.balance > 0.001) {
                     double toPay = remaining > tx.balance ? tx.balance : remaining;
                     appState.addPayment(tx.id, toPay);
                     remaining -= toPay;
@@ -3026,14 +3201,43 @@ class _CreditsScreenState extends State<CreditsScreen> {
               ],
             ),
             actions: [
+              TextButton(
+                onPressed: () {
+                  showDialog(
+                    context: ctx,
+                    builder: (ctx2) => AlertDialog(
+                      backgroundColor: const Color(0xFF1E1E1E),
+                      title: const Text('Eliminar Abono'),
+                      content: const Text('¿Estás seguro de que deseas eliminar este abono?'),
+                      actions: [
+                        TextButton(onPressed: () => Navigator.pop(ctx2), child: const Text('Cancelar')),
+                        ElevatedButton(
+                          style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF800020)),
+                          onPressed: () {
+                            appState.deletePayment(tx.id, paymentIndex);
+                            Navigator.pop(ctx2); // Cerrar confirmación
+                            Navigator.pop(ctx);  // Cerrar edición
+                            ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Abono eliminado')));
+                          },
+                          child: const Text('Eliminar'),
+                        ),
+                      ],
+                    ),
+                  );
+                },
+                child: const Text('Eliminar', style: TextStyle(color: Colors.redAccent)),
+              ),
+              const Spacer(),
               TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar')),
               ElevatedButton(
                 style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF800020), foregroundColor: Colors.white),
                 onPressed: () {
-                  final newAmount = double.tryParse(amountCtrl.text) ?? payment.amount;
-                  appState.updatePayment(tx.id, paymentIndex, newAmount, selectedDate);
-                  Navigator.pop(ctx);
-                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Abono actualizado')));
+                  final val = double.tryParse(amountCtrl.text) ?? 0;
+                  if (val > 0) {
+                    appState.updatePayment(tx.id, paymentIndex, val, selectedDate);
+                    Navigator.pop(ctx);
+                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Abono actualizado')));
+                  }
                 },
                 child: const Text('Guardar'),
               ),
@@ -3080,7 +3284,7 @@ class _CreditsScreenState extends State<CreditsScreen> {
           final archivedTxs = appState.transactions.where((tx) => tx.isArchived).toList();
           Map<String, List<ClientTransaction>> archGroups = {};
           for (var tx in archivedTxs) {
-            String key = tx.clientName.trim().toLowerCase();
+            String key = _normalizeName(tx.clientName);
             archGroups.putIfAbsent(key, () => []).add(tx);
           }
           final keys = archGroups.keys.toList();
@@ -3109,6 +3313,7 @@ class _CreditsScreenState extends State<CreditsScreen> {
                           final txs = archGroups[keys[index]]!;
                           final name = txs.first.clientName;
                           return ListTile(
+                            key: Key('archived_tile_${keys[index]}'),
                             title: Text(name.toUpperCase(), style: const TextStyle(fontWeight: FontWeight.bold)),
                             subtitle: Text('${txs.length} transacciones registradas'),
                             trailing: Row(
@@ -3180,12 +3385,12 @@ class _CreditsScreenState extends State<CreditsScreen> {
       itemsMsg += "- $k: ${formatCurrency.format(v)} pendiente\n";
     });
     
-    final String message = "📊 *ESTADO DE CUENTA - STRATOS* 📊\n\n"
+    final String message = "📊 *ESTADO DE CUENTA - NUSETOS* 📊\n\n"
         "Hola *${name}*, aquí tienes el resumen de tus compras:\n\n"
         "$itemsMsg\n"
         "💰 *DEUDA TOTAL:* ${formatCurrency.format(total)}\n\n"
         "¡Gracias por tu confianza!\n"
-        "_Gestionado con STRATOS_";
+        "_Gestionado con NUSETOS_";
 
     final String encodedMsg = Uri.encodeComponent(message);
     final String url = phone != null && phone.isNotEmpty
